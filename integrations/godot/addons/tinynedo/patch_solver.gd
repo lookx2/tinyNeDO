@@ -24,7 +24,7 @@ var _active := false
 func initialize(rest: PackedVector3Array, edges: Array, groups: PackedInt32Array, capsule_count: int) -> bool:
 	_count = rest.size()
 	_caps = capsule_count
-	if _count < 1 or _count > CAPACITY or groups.size() != _count or _caps < 0:
+	if _count < 1 or _count > CAPACITY or groups.size() != _count or _caps < 0 or _caps > CAPACITY/2:
 		return false
 	for group in groups:
 		if group < 0: return false
@@ -68,11 +68,11 @@ func _open(graph: PackedByteArray):
 	if _pipeline.is_valid():
 		var fmt := RDTextureFormat.new()
 		fmt.width = CAPACITY
-		fmt.height = 1
+		fmt.height = 2
 		fmt.format = RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT
 		fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
 		var zero := PackedByteArray()
-		zero.resize(CAPACITY*16)
+		zero.resize(CAPACITY*2*16)
 		_output = _own(_rd.texture_create(fmt, RDTextureView.new(), [zero]))
 		var weights: PackedByteArray = WEIGHTS.get_meta("packed")
 		_frame = _own(_rd.storage_buffer_create(16*(CAPACITY+2*_caps+_groups)))
@@ -131,7 +131,10 @@ func _dispatch(frame: PackedByteArray, dt: float, accel: Vector3, reset: bool, s
 		var pass_id := 0 if k==0 else (k-1)%8+1
 		pc.encode_s32(0,pass_id)
 		_rd.compute_list_set_push_constant(list,pc,pc.size())
-		_rd.compute_list_dispatch(list,1,1,1)
+		var groups := 1
+		if pass_id==2 or pass_id==6: groups=_count
+		elif pass_id>=3 and pass_id<=5: groups=_groups
+		_rd.compute_list_dispatch(list,groups,1,1)
 		if k < 8*maxi(1,steps): _rd.compute_list_add_barrier(list)
 	_rd.compute_list_end()
 	_rd.capture_timestamp("tinyNeDO end")

@@ -31,11 +31,6 @@ float gelu(float x) {
     float poly=(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-.284496736)*t+.254829592)*t;
     return .5*x*(1.+sign(x)*(1.-poly*exp(-a*a)));
 }
-float mean32(float a[32]) {float m=0.; for(int k=0;k<32;k++) m+=a[k]; return m/32.;}
-float inv_std(float a[32],float m) {
-    float v=0.; for(int k=0;k<32;k++){float d=a[k]-m; v+=d*d;}
-    return inversesqrt(v/32.+1e-5);
-}
 vec3 project_body(vec3 v) {
     for(int c=0;c<p.capsules;c++) {
         vec4 a=capsule[2*c], b=capsule[2*c+1]; vec3 ab=b.xyz-a.xyz;
@@ -65,72 +60,116 @@ void gradient(int i) {
     }
     s[i].grad=vec4(g*target[i].w,0.);
 }
-void encode(int i) {
-    float sq=0., n=0.;
-    for(int j=0;j<p.count;j++) {sq+=dot(s[j].grad.xyz,s[j].grad.xyz); n+=target[j].w;}
-    float inv_rms=inversesqrt(max(sq/max(3.*n,1.),1e-24));
-    vec3 a=10.*tanh(s[i].grad.xyz*inv_rms*.1);
-    vec3 b=10.*tanh(s[i].last_grad.xyz*inv_rms*.1);
-    vec3 c=10.*tanh(s[i].last_update.xyz/exp(log_scale.xyz)*.1);
-    float f[9]=float[9](a.x,a.y,a.z,b.x,b.y,b.z,c.x,c.y,c.z);
-    float h1[32],h0[32];
-    for(int o=0;o<32;o++){float v=w(384+o);for(int k=0;k<9;k++)v+=f[k]*w(k*32+o);h1[o]=act(v);}
-    for(int o=0;o<32;o++){float v=w(1440+o);for(int k=0;k<32;k++)v+=h1[k]*w(416+k*32+o);h0[o]=v;}
-    float m=mean32(h0), inv=inv_std(h0,m);
-    for(int o=0;o<32;o++){s[i].h0[o]=h0[o];s[i].v[o]=(h0[o]-m)*inv*w(1472+o)+w(1504+o);}
+// One workgroup per vertex, one lane per output neuron. Every invocation
+// reaches the shared-memory barriers, including lanes outside the layer width.
+shared float a_mem[64], b_mem[64], residual[32], mean_h, inv_h;
+void normalize32(int lane) {
+    barrier();
+    if(lane==0){
+        float sum=0.; for(int k=0;k<32;k++)sum+=a_mem[k];
+        mean_h=sum/32.;
+        float sq=0.;for(int k=0;k<32;k++){float d=a_mem[k]-mean_h;sq+=d*d;}
+        inv_h=inversesqrt(sq/32.+1e-5);
+    }
+    barrier();
 }
-// Each cluster contains consecutive vertices of a connected chain. A negative
-// graph entry in the padding after the length matrix is unnecessary: derive the
-// coarse graph once on the host and pass it after the capsule array as bit masks.
-bool linked(int i,int j) {
-    uint mask=floatBitsToUint(capsule[2*p.capsules+i][j/32]);
+void encode(int i,int lane) {
+    if(lane==0){
+        float sq=0.,n=0.;
+        for(int j=0;j<p.count;j++){sq+=dot(s[j].grad.xyz,s[j].grad.xyz);n+=target[j].w;}
+        float inv_rms=inversesqrt(max(sq/max(3.*n,1.),1e-24));
+        vec3 g=10.*tanh(s[i].grad.xyz*inv_rms*.1);
+        vec3 last=10.*tanh(s[i].last_grad.xyz*inv_rms*.1);
+        vec3 update=10.*tanh(s[i].last_update.xyz/exp(log_scale.xyz)*.1);
+        for(int k=0;k<3;k++){a_mem[k]=g[k];a_mem[3+k]=last[k];a_mem[6+k]=update[k];}
+    }
+    barrier();
+    if(lane<32){
+        float x=w(384+lane); for(int k=0;k<9;k++)x+=a_mem[k]*w(k*32+lane);
+        b_mem[lane]=act(x);
+    }
+    barrier();
+    if(lane<32){
+        float x=w(1440+lane);for(int k=0;k<32;k++)x+=b_mem[k]*w(416+k*32+lane);
+        a_mem[lane]=x;s[i].h0[lane]=x;
+    }
+    normalize32(lane);
+    if(lane<32)s[i].v[lane]=(a_mem[lane]-mean_h)*inv_h*w(1472+lane)+w(1504+lane);
+}
+bool linked(int c,int j) {
+    uint mask=floatBitsToUint(capsule[2*p.capsules+c][j/32]);
     return (mask & (1u<<uint(j%32)))!=0u;
 }
-void restrict_group(int c) {
-    for(int o=0;o<32;o++){
-        float sum=0., n=0.;
-        for(int i=0;i<p.count;i++) if(group_of[i]==c){sum+=round(s[i].v[o]*4096.)/4096.;n++;}
-        restriction[c*32+o]=sum/max(n,1.);
+void restrict_group(int c,int lane) {
+    if(lane>=32)return;
+    float sum=0., n=0.;
+    for(int i=0;i<p.count;i++)if(group_of[i]==c){sum+=round(s[i].v[lane]*4096.)/4096.;n++;}
+    restriction[c*32+lane]=sum/max(n,1.);
+}
+void coarse(int c,int lane,bool first) {
+    if(lane<32){
+        float x=0.,count=0.;
+        for(int j=0;j<p.clusters;j++)if(linked(c,j)){
+            x+=first?restriction[j*32+lane]:coarse_hidden[j*32+lane];count++;
+        }
+        a_mem[lane]=x/max(count,1.);
+    }
+    barrier();
+    if(lane<32){
+        int base=first?9160:10216;float x=w(base+1024+lane);
+        for(int k=0;k<32;k++)x+=a_mem[k]*w(base+k*32+lane);
+        if(first)coarse_hidden[c*32+lane]=act(x);else correction[c*32+lane]=x;
     }
 }
-void coarse(int c,bool first) {
-    float h[32]; for(int k=0;k<32;k++) h[k]=0.;
-    float n=0.;
-    for(int j=0;j<p.clusters;j++) if(linked(c,j)){
-        for(int k=0;k<32;k++) h[k]+=first?restriction[j*32+k]:coarse_hidden[j*32+k];
-        n++;
+void direction(int i,int lane) {
+    if(lane<32){
+        float sum=0.,n=0.;
+        for(int j=0;j<p.count;j++)if(i==j || lengths[i*64+j]>0.){sum+=s[j].v[lane];n++;}
+        b_mem[lane]=sum/n;
     }
-    for(int o=0;o<32;o++){int base=first?9160:10216;float a=w(base+1024+o);
-        for(int k=0;k<32;k++) a+=h[k]/max(n,1.)*w(base+k*32+o);
-        if(first) coarse_hidden[c*32+o]=act(a);else correction[c*32+o]=a;
+    barrier();
+    if(lane<32){
+        float x=s[i].h0[lane]+correction[group_of[i]*32+lane]+w(2560+lane);
+        for(int k=0;k<32;k++)x+=b_mem[k]*w(1536+k*32+lane);
+        residual[lane]=x;a_mem[lane]=x;
+    }
+    normalize32(lane);
+    float mid=w(4640+lane);
+    for(int k=0;k<32;k++)mid+=(a_mem[k]-mean_h)*inv_h*w(2592+k*64+lane);
+    b_mem[lane]=gelu(mid);
+    barrier();
+    if(lane<32){
+        float x=residual[lane]+w(6752+lane);
+        for(int k=0;k<64;k++)x+=b_mem[k]*w(4704+k*32+lane);
+        a_mem[lane]=x;
+    }
+    normalize32(lane);
+    if(lane<32){b_mem[lane]=(a_mem[lane]-mean_h)*inv_h;s[i].h[lane]=b_mem[lane];}
+    barrier();
+    if(lane<32){
+        float x=w(7808+lane);for(int k=0;k<32;k++)x+=b_mem[k]*w(6784+k*32+lane);
+        a_mem[lane]=act(x);
+    }
+    barrier();
+    if(lane==0){
+        vec3 d=vec3(w(7968),w(7969),w(7970));
+        for(int k=0;k<32;k++){int j=7840+4*k;d+=a_mem[k]*vec3(w(j),w(j+1),w(j+2));}
+        s[i].direction=vec4(tanh(d),0.);
     }
 }
-void direction(int i) {
-    float neigh[32], r[32], mid[64], ho[32], dh[32];
-    for(int k=0;k<32;k++) neigh[k]=0.;
-    float n=0.;
-    for(int j=0;j<p.count;j++) if(i==j || lengths[i*64+j]>0.){
-        for(int k=0;k<32;k++)neigh[k]+=s[j].v[k];n++;
+void scale_head(int lane) {
+    if(lane<32){
+        float x=0.;for(int j=0;j<p.count;j++)x+=s[j].h[lane];
+        a_mem[lane]=round(x*4096.)/(4096.*float(p.count));
     }
-    for(int o=0;o<32;o++){float a=s[i].h0[o]+correction[group_of[i]*32+o]+w(2560+o);
-        for(int k=0;k<32;k++)a+=neigh[k]/n*w(1536+k*32+o);r[o]=a;}
-    float m=mean32(r), inv=inv_std(r,m);
-    for(int o=0;o<64;o++){float a=w(4640+o);for(int k=0;k<32;k++)a+=(r[k]-m)*inv*w(2592+k*64+o);mid[o]=gelu(a);}
-    for(int o=0;o<32;o++){float a=r[o]+w(6752+o);for(int k=0;k<64;k++)a+=mid[k]*w(4704+k*32+o);ho[o]=a;}
-    m=mean32(ho);inv=inv_std(ho,m);
-    for(int k=0;k<32;k++){ho[k]=(ho[k]-m)*inv;s[i].h[k]=ho[k];}
-    for(int o=0;o<32;o++){float a=w(7808+o);for(int k=0;k<32;k++)a+=ho[k]*w(6784+k*32+o);dh[o]=act(a);}
-    vec3 d=vec3(w(7968),w(7969),w(7970));
-    for(int k=0;k<32;k++){int a=7840+k*4;d+=dh[k]*vec3(w(a),w(a+1),w(a+2));}
-    s[i].direction=vec4(tanh(d),0.);
-}
-void scale_head() {
-    float h[32], sh[32];
-    for(int k=0;k<32;k++){float a=0.;for(int j=0;j<p.count;j++)a+=s[j].h[k];h[k]=round(a*4096.)/(4096.*float(p.count));}
-    for(int o=0;o<32;o++){float a=w(8996+o);for(int k=0;k<32;k++)a+=h[k]*w(7972+k*32+o);sh[o]=act(a);}
-    vec3 z=vec3(w(9156),w(9157),w(9158));
-    for(int k=0;k<32;k++){int a=9028+k*4;z+=sh[k]*vec3(w(a),w(a+1),w(a+2));}
-    log_scale.xyz=clamp(log_scale.xyz+2.*tanh(z*.5)-1.,vec3(-11.5),vec3(.5));
+    barrier();
+    if(lane<32){float x=w(8996+lane);for(int k=0;k<32;k++)x+=a_mem[k]*w(7972+k*32+lane);b_mem[lane]=act(x);}
+    barrier();
+    if(lane==0){
+        vec3 z=vec3(w(9156),w(9157),w(9158));
+        for(int k=0;k<32;k++){int j=9028+4*k;z+=b_mem[k]*vec3(w(j),w(j+1),w(j+2));}
+        log_scale.xyz=clamp(log_scale.xyz+2.*tanh(z*.5)-1.,vec3(-11.5),vec3(.5));
+    }
 }
 void accept_step(int i) {
     vec3 x=s[i].position.xyz, next=target[i].xyz;
@@ -142,18 +181,20 @@ void accept_step(int i) {
     imageStore(deformation,ivec2(i,0),vec4(next-target[i].xyz,1.));
 }
 void main(){
-    int i=int(gl_GlobalInvocationID.x);
-    if(i>=p.count)return;
+    int lane=int(gl_LocalInvocationID.x), group=int(gl_WorkGroupID.x);
     switch(p.pass_id){
-        case 0:predict(i);break;
-        case 1:gradient(i);break;
-        case 2:encode(i);break;
-        case 3:if(i<p.clusters)restrict_group(i);break;
-        case 4:if(i<p.clusters)coarse(i,true);break;
-        case 5:if(i<p.clusters)coarse(i,false);break;
-        case 6:direction(i);break;
-        case 7:if(i==0)scale_head();break;
-        case 8:accept_step(i);break;
+        case 0:
+            if(lane<p.count)predict(lane);
+            if(lane<2*p.capsules)imageStore(deformation,ivec2(lane,1),capsule[lane]);
+            break;
+        case 1:if(lane<p.count)gradient(lane);break;
+        case 2:encode(group,lane);break;
+        case 3:restrict_group(group,lane);break;
+        case 4:coarse(group,lane,true);break;
+        case 5:coarse(group,lane,false);break;
+        case 6:direction(group,lane);break;
+        case 7:scale_head(lane);break;
+        case 8:if(lane<p.count)accept_step(lane);break;
     }
 }
 

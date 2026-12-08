@@ -8,6 +8,8 @@ Call `initialize(rest_positions, edges, group_ids, capsule_count)` once. Each ed
 
 The physics model uses length springs, pose attachment, and body capsules. The graph encoder, two-level coarse correction, direction head, and scale head use the bundled Tiny-NeDO v2 weights. Each GPU workgroup evaluates one point's network with a lane per output channel. Self-collision and garment layers are outside this solver's scope.
 
+At initialization the solver builds sorted neighbor lists and expands the FP16 checkpoint into FP32 tiles. Each neural lane loads four weights at a time and accumulates them in checkpoint order. The two-iteration solve uses 13 compute dispatches. The GPU holds approximately 44 KiB of weights per patch.
+
 ## Trying the patch solver
 
 Copy `addons/tinynedo` into your Godot project. Instantiate `preload("res://addons/tinynedo/patch_solver.gd").new()` from your character integration. Use a compute-capable renderer and check the result of `initialize` before enabling the material that samples the texture. The shader is imported directly by Godot. This path was tested with the Godot 4.7.2 Mobile renderer on a Galaxy Tab S7+ using Vulkan.

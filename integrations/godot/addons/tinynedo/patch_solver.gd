@@ -4,22 +4,27 @@ extends RefCounted
 const SHADER := preload("shaders/patch_v2.glsl")
 const WEIGHTS := preload("weights_v2.tres")
 const CAPACITY := 64
+# Static graph layout in patch_v2.glsl, in bytes.
+const GROUP_MASKS := CAPACITY * 4
+const NODE_RANGES := GROUP_MASKS + CAPACITY * 8
+const NEIGHBORS := NODE_RANGES + CAPACITY * 8
+enum Pass { PREDICT, ENCODE, RESTRICT, COARSE_FIRST, COARSE_SECOND, DIRECTION, APPLY }
 var texture := Texture2DRD.new()
 var iterations := 2
 var last_gpu_ms := -1.0
 var last_gpu_frame := -1
 var _rd: RenderingDevice
 var _rids: Array[RID] = []
-var _pipeline: RID
+var _pipelines: Array[RID] = []
 var _set: RID
 var _output: RID
 var _frame: RID
 var _count: int
 var _groups: int
 var _caps: int
-var _adjacency := PackedByteArray()
 var _opened := Semaphore.new()
 var _active := false
+static var _gpu_weights := PackedByteArray()
 
 func initialize(rest: PackedVector3Array, edges: Array, groups: PackedInt32Array, capsule_count: int) -> bool:
 	_count = rest.size()
@@ -32,40 +37,81 @@ func initialize(rest: PackedVector3Array, edges: Array, groups: PackedInt32Array
 	if _groups > _count or RenderingServer.get_rendering_device() == null:
 		return false
 	var graph := PackedByteArray()
-	graph.resize(4*(CAPACITY + CAPACITY*CAPACITY))
-	_adjacency.resize(_groups*16)
+	graph.resize(NEIGHBORS)
+	var adjacent: Array[Dictionary] = []
 	for i in _count:
 		graph.encode_s32(i*4, groups[i])
-		_link_groups(groups[i],groups[i])
+		_link_groups(graph, groups[i], groups[i])
+		adjacent.append({})
+		adjacent[i][i] = 0.0
 	for edge in edges:
 		var a: int = edge[0]
 		var b: int = edge[1]
 		if a < 0 or b < 0 or a >= _count or b >= _count: return false
 		var length_m := rest[a].distance_to(rest[b])
-		graph.encode_float(4*(CAPACITY+a*CAPACITY+b),length_m)
-		graph.encode_float(4*(CAPACITY+b*CAPACITY+a),length_m)
-		_link_groups(groups[a],groups[b])
-		_link_groups(groups[b],groups[a])
+		if length_m > 0.0:
+			adjacent[a][b] = length_m
+			adjacent[b][a] = length_m
+		_link_groups(graph, groups[a], groups[b])
+		_link_groups(graph, groups[b], groups[a])
+	var offset := 0
+	for i in _count:
+		# Keep accumulation in vertex-index order, including the node itself.
+		var indices := adjacent[i].keys()
+		indices.sort()
+		graph.encode_s32(NODE_RANGES + 8*i, offset)
+		graph.encode_s32(NODE_RANGES + 8*i + 4, offset + indices.size())
+		graph.resize(NEIGHBORS + 8*(offset + indices.size()))
+		for j in indices:
+			graph.encode_s32(NEIGHBORS + 8*offset, j)
+			graph.encode_float(NEIGHBORS + 8*offset + 4, adjacent[i][j])
+			offset += 1
 	RenderingServer.call_on_render_thread(_open.bind(graph))
 	_opened.wait()
 	if _active:
 		texture.texture_rd_rid = _output
 	return _active
 
-func _link_groups(a: int, b: int):
-	var byte := a*16 + (b >> 3)
-	_adjacency[byte] |= 1 << (b % 8)
+func _link_groups(graph: PackedByteArray, a: int, b: int):
+	var byte := GROUP_MASKS + a*8 + (b >> 3)
+	graph[byte] |= 1 << (b % 8)
 
 func _own(rid: RID) -> RID:
 	if rid.is_valid(): _rids.append(rid)
 	return rid
 
+static func _packed_weights() -> PackedByteArray:
+	if not _gpu_weights.is_empty(): return _gpu_weights
+	var checkpoint: PackedByteArray = WEIGHTS.get_meta("packed")
+	var scalar := PackedFloat32Array()
+	scalar.resize(checkpoint.size() / 2)
+	for i in scalar.size():
+		scalar[i] = checkpoint.decode_half(2*i)
+	var tiled := scalar.duplicate()
+	# Each GPU lane reads four consecutive input coefficients for its neuron.
+	# Biases, input projection and three-component heads retain checkpoint order.
+	for layer in [Vector3i(416,32,32), Vector3i(1536,32,32), Vector3i(2592,32,64),
+			Vector3i(4704,64,32), Vector3i(6784,32,32), Vector3i(7972,32,32),
+			Vector3i(9160,32,32), Vector3i(10216,32,32)]:
+		for first in range(0, layer.y, 4):
+			for output in layer.z:
+				for k in 4:
+					tiled[layer.x + first*layer.z + 4*output+k] = scalar[layer.x + (first+k)*layer.z + output]
+	_gpu_weights = tiled.to_byte_array()
+	return _gpu_weights
+
 func _open(graph: PackedByteArray):
 	_rd = RenderingServer.get_rendering_device()
 	var shader := _own(_rd.shader_create_from_spirv(SHADER.get_spirv()))
 	if shader.is_valid():
-		_pipeline = _own(_rd.compute_pipeline_create(shader))
-	if _pipeline.is_valid():
+		for pass_id in Pass.size():
+			var specialization := RDPipelineSpecializationConstant.new()
+			specialization.constant_id = 0
+			specialization.value = pass_id
+			var pipeline := _own(_rd.compute_pipeline_create(shader, [specialization]))
+			if not pipeline.is_valid(): break
+			_pipelines.append(pipeline)
+	if _pipelines.size() == Pass.size():
 		var fmt := RDTextureFormat.new()
 		fmt.width = CAPACITY
 		fmt.height = 2
@@ -74,8 +120,8 @@ func _open(graph: PackedByteArray):
 		var zero := PackedByteArray()
 		zero.resize(CAPACITY*2*16)
 		_output = _own(_rd.texture_create(fmt, RDTextureView.new(), [zero]))
-		var weights: PackedByteArray = WEIGHTS.get_meta("packed")
-		_frame = _own(_rd.storage_buffer_create(16*(CAPACITY+2*_caps+_groups)))
+		var weights := _packed_weights()
+		_frame = _own(_rd.storage_buffer_create(16*(CAPACITY+2*_caps)))
 		var resources := [
 			_own(_rd.storage_buffer_create(weights.size(),weights)),
 			_own(_rd.storage_buffer_create(_count*(7*16+96*4))),
@@ -97,7 +143,6 @@ func _open(graph: PackedByteArray):
 
 func advance(frame: PackedByteArray, dt: float, acceleration: Vector3, reset: bool):
 	if not _active or dt <= 0. or frame.size() != 16*(CAPACITY+2*_caps): return
-	frame.append_array(_adjacency)
 	RenderingServer.call_on_render_thread(_dispatch.bind(frame,dt,acceleration,reset,iterations))
 
 func _dispatch(frame: PackedByteArray, dt: float, accel: Vector3, reset: bool, steps: int):
@@ -125,17 +170,20 @@ func _dispatch(frame: PackedByteArray, dt: float, accel: Vector3, reset: bool, s
 	pc.encode_float(36,accel.y)
 	pc.encode_float(40,accel.z)
 	var list := _rd.compute_list_begin()
-	_rd.compute_list_bind_compute_pipeline(list,_pipeline)
-	_rd.compute_list_bind_uniform_set(list,_set,0)
-	for k in range(1+8*maxi(1,steps)):
-		var pass_id := 0 if k==0 else (k-1)%8+1
-		pc.encode_s32(0,pass_id)
-		_rd.compute_list_set_push_constant(list,pc,pc.size())
+	var count_steps := maxi(1, steps)
+	var dispatches := 1 + count_steps * Pass.APPLY
+	for k in dispatches:
+		var pass_id := Pass.PREDICT if k == 0 else 1 + (k-1) % Pass.APPLY
+		var final_dispatch := k == dispatches-1
+		_rd.compute_list_bind_compute_pipeline(list, _pipelines[pass_id])
+		if k == 0: _rd.compute_list_bind_uniform_set(list, _set, 0)
+		pc.encode_s32(0, int(final_dispatch))
+		_rd.compute_list_set_push_constant(list, pc, pc.size())
 		var groups := 1
-		if pass_id==2 or pass_id==6: groups=_count
-		elif pass_id>=3 and pass_id<=5: groups=_groups
-		_rd.compute_list_dispatch(list,groups,1,1)
-		if k < 8*maxi(1,steps): _rd.compute_list_add_barrier(list)
+		if pass_id == Pass.ENCODE or pass_id == Pass.DIRECTION: groups = _count
+		elif pass_id >= Pass.RESTRICT and pass_id <= Pass.COARSE_SECOND: groups = _groups
+		_rd.compute_list_dispatch(list, groups, 1, 1)
+		if not final_dispatch: _rd.compute_list_add_barrier(list)
 	_rd.compute_list_end()
 	_rd.capture_timestamp("tinyNeDO end")
 
@@ -146,6 +194,7 @@ func close():
 		RenderingServer.call_on_render_thread(_free)
 
 func _free():
+	_pipelines.clear()
 	_rids.reverse()
 	for rid in _rids: _rd.free_rid(rid)
 	_rids.clear()
